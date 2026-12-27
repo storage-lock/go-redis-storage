@@ -58,6 +58,47 @@ end
 `
 )
 
+// batchScript 多 key 条件写。整个批次在一次 EVAL 里完成：
+// Redis 单线程执行脚本，脚本内不存在"检查完 A 后 B 被别人改掉"的窗口。
+//
+// KEYS 按 op 成对排列：第 i 个 op 用 KEYS[2i-1]（lock key）与 KEYS[2i]（watch 频道）。
+// ARGV 按 op 三个一组：期望版本（"0" 表示必须不存在）、新版本、新 json。
+// 返回 0 成功；1 有"必须不存在"的 key 已存在；2 有"版本必须匹配"的 key 不存在或版本不符。
+//
+// 两轮遍历：先检查全部前提，再全部写入。任何前提不成立时一个 key 都没有被写。
+const batchScript = `
+local stride = 3
+local count = #KEYS / 2
+
+-- 第一轮：检查全部前提，不改任何数据
+for i = 1, count do
+    local expected = ARGV[(i - 1) * stride + 1]
+    local key = KEYS[(i - 1) * 2 + 1]
+    if expected == '0' then
+        if redis.call('EXISTS', key) == 1 then
+            return 1
+        end
+    else
+        local current = redis.call('HGET', key, 'version')
+        if current ~= expected then
+            return 2
+        end
+    end
+end
+
+-- 第二轮：全部写入，并通知监听方
+for i = 1, count do
+    local offset = (i - 1) * stride
+    local key = KEYS[(i - 1) * 2 + 1]
+    local channel = KEYS[(i - 1) * 2 + 2]
+    local newVersion = ARGV[offset + 2]
+    local json = ARGV[offset + 3]
+    redis.call('HSET', key, 'version', newVersion, 'json', json)
+    redis.call('PUBLISH', channel, json)
+end
+return 0
+`
+
 // ------------------------------------------------ ---------------------------------------------------------------------
 
 // RedisStorage 基于 Redis 的存储引擎实现
@@ -102,6 +143,7 @@ func (x *RedisStorage) Capabilities() []storage.StorageCapability {
 		storage.CapabilityReliableTime,
 		storage.CapabilityAtomicDelete,
 		storage.CapabilityWatch,
+		storage.CapabilityAtomicBatch,
 	}
 }
 
@@ -393,3 +435,54 @@ func (x *RedisStorage) currentLockInformation(ctx context.Context, lockId string
 }
 
 // ------------------------------------------------ ---------------------------------------------------------------------
+
+// CompareAndSwapBatch 用单个 Lua 脚本实现多 key 条件写。
+//
+// Redis 没有事务性多 key CAS（MULTI/EXEC 只能保证命令不被打断，不能"全有全无"地
+// 条件写），但一次 EVAL 是单线程独占执行的：脚本里先检查完所有 key 的前提，
+// 再统一写入，中间没有任何其它客户端命令能插进来，因此语义等价于一次线性一致提交。
+//
+// 与 memory 实现保持一致的约定：
+//   - 参数非法（空 LockID、nil Information、NewVersion=0、重复 LockID）在任何存储
+//     访问之前返回 ErrInvalidOptions，一个 key 都不写。
+//   - expected==0 时"必须不存在"，冲突返回 ErrLockAlreadyExists。
+//   - expected>0 时"版本必须正好等于它"，不匹配返回 ErrVersionMiss。
+//   - 空 ops 为空操作。
+func (x *RedisStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CASOp) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ops))
+	keys := make([]string, 0, len(ops)*2)
+	args := make([]interface{}, 0, len(ops)*3)
+	for _, op := range ops {
+		if op.LockID == "" || op.Information == nil || op.NewVersion == 0 {
+			return storage_lock.ErrInvalidOptions
+		}
+		if _, dup := seen[op.LockID]; dup {
+			return storage_lock.ErrInvalidOptions
+		}
+		seen[op.LockID] = struct{}{}
+		keys = append(keys, x.lockKey(op.LockID), x.publishChannel(op.LockID))
+		args = append(args,
+			strconv.FormatUint(uint64(op.ExpectedVersion), 10),
+			strconv.FormatUint(uint64(op.NewVersion), 10),
+			op.Information.ToJsonString(),
+		)
+	}
+	result, err := x.client.Eval(ctx, batchScript, keys, args...).Int64()
+	if err != nil {
+		return err
+	}
+	switch result {
+	case 0:
+		return nil
+	case 1:
+		return storage_lock.ErrLockAlreadyExists
+	case 2:
+		return storage_lock.ErrVersionMiss
+	default:
+		// 脚本只可能返回 0/1/2；其它值说明脚本与客户端不匹配，不能当成成功。
+		return fmt.Errorf("redis batch script returned unexpected code %d", result)
+	}
+}
