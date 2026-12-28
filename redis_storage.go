@@ -22,10 +22,16 @@ import (
 
 const (
 	// createScript 原子创建：key 不存在时写入 version 和 json，返回 1；已存在返回 0
-	// 写入成功后向 KEYS[2]（watch 频道）PUBLISH 新的 json，驱动 Watch() 的通知
+	// 写入成功后向 KEYS[2]（watch 频道）PUBLISH 新的 json，驱动 Watch() 的通知。
+	// ARGV[3] 是这条记录的服务端 TTL（相对剩余毫秒，0 表示不设）：剩余量由 Go 侧用
+	// Redis 自己的 TIME 算出（与脚本内的时钟同源），再交给 PEXPIRE；到期由 Redis 自己删除，
+	// 其它参与者的可见性不再依赖其壁钟。
 	createScript = `
 if redis.call('EXISTS', KEYS[1]) == 0 then
     redis.call('HSET', KEYS[1], 'version', ARGV[1], 'json', ARGV[2])
+    if ARGV[3] ~= '0' then
+        redis.call('PEXPIRE', KEYS[1], ARGV[3])
+    end
     redis.call('PUBLISH', KEYS[2], ARGV[2])
     return 1
 else
@@ -38,6 +44,11 @@ end
 	updateScript = `
 if redis.call('HGET', KEYS[1], 'version') == ARGV[1] then
     redis.call('HSET', KEYS[1], 'version', ARGV[2], 'json', ARGV[3])
+    if ARGV[4] ~= '0' then
+        redis.call('PEXPIRE', KEYS[1], ARGV[4])
+    else
+        redis.call('PERSIST', KEYS[1])
+    end
     redis.call('PUBLISH', KEYS[2], ARGV[3])
     return 1
 else
@@ -67,7 +78,7 @@ end
 //
 // 两轮遍历：先检查全部前提，再全部写入。任何前提不成立时一个 key 都没有被写。
 const batchScript = `
-local stride = 3
+local stride = 4
 local count = #KEYS / 2
 
 -- 第一轮：检查全部前提，不改任何数据
@@ -94,6 +105,12 @@ for i = 1, count do
     local newVersion = ARGV[offset + 2]
     local json = ARGV[offset + 3]
     redis.call('HSET', key, 'version', newVersion, 'json', json)
+    local ttl = ARGV[offset + 4]
+    if ttl ~= '0' then
+        redis.call('PEXPIRE', key, ttl)
+    else
+        redis.call('PERSIST', key)
+    end
     redis.call('PUBLISH', channel, json)
 end
 return 0
@@ -130,6 +147,14 @@ func NewRedisStorage(ctx context.Context, options *RedisStorageOptions) (*RedisS
 
 const RedisStorageName = "redis-storage"
 
+// DefaultRedisRecordTTLGrace 是记录级 TTL 在"整租期"之外的最小余量（默认 60s）。
+//
+// 记录里没有 LockBeginTime，无法反推这次租期有多长，所以只能把"距上一次写入
+// 至少再活这么久"作为下限。小于 1 秒的记录租期、或一次迟到的写入，靠它才不会被
+// 提前删掉；队列元素被认领后超过一个短租期没重写，也靠它保住 payload。
+// 想要崩溃兜底更快生效的部署可以用 SetRecordTTLGrace 调小它。
+const DefaultRedisRecordTTLGrace = 60 * time.Second
+
 func (x *RedisStorage) GetName() string {
 	return RedisStorageName
 }
@@ -137,6 +162,11 @@ func (x *RedisStorage) GetName() string {
 // Capabilities 声明 Redis 存储支持的能力
 // Redis 通过 Lua 脚本实现原子 CAS，通过 TIME 命令提供服务端时间，Lua DEL 实现真删，
 // 且支持 Keyspace Notifications 作为 Watch 能力。
+// BindRecordLease 声明本存储会按记录租期给 key 设服务端 TTL（PEXPIRE）。
+func (x *RedisStorage) BindRecordLease() bool {
+	return x.options != nil && !x.options.DisableRecordTTL
+}
+
 func (x *RedisStorage) Capabilities() []storage.StorageCapability {
 	return []storage.StorageCapability{
 		storage.CapabilityCAS,
@@ -172,6 +202,7 @@ func (x *RedisStorage) CreateWithVersion(ctx context.Context, lockId string, ver
 	result, err := x.client.Eval(ctx, createScript, []string{key, x.publishChannel(lockId)},
 		strconv.FormatUint(uint64(version), 10),
 		lockInformation.ToJsonString(),
+		strconv.FormatInt(x.ttlMillis(lockInformation), 10),
 	).Int64()
 	if err != nil {
 		return err
@@ -190,6 +221,7 @@ func (x *RedisStorage) UpdateWithVersion(ctx context.Context, lockId string, exc
 		strconv.FormatUint(uint64(exceptedVersion), 10),
 		strconv.FormatUint(uint64(newVersion), 10),
 		lockInformation.ToJsonString(),
+		strconv.FormatInt(x.ttlMillis(lockInformation), 10),
 	).Int64()
 	if err != nil {
 		return err
@@ -227,6 +259,60 @@ func (x *RedisStorage) Get(ctx context.Context, lockId string) (string, error) {
 		return "", err
 	}
 	return result, nil
+}
+
+// ttlMillis 把记录折算成 key 的 PEXPIRE 毫秒数；0 表示不设 TTL（墓碑、关闭开关）。
+//
+// 规则是"距这一次写入至少再活 RecordTTLGrace（默认 60s），且覆盖记录的完整租期"：
+//
+//	TTL = max(剩余租期, 0, grace) + 可选延长余量
+//
+// 为什么不是"剩余租期"：那样任何一次写入都会把记录的生命周期截到它自己的到期点，
+// 到期那一刻别人的接管写在租约删除之后落库，记录已不存在，核心走 lockNotExists
+// 把版本号写回 1，fencing 令牌回退；队列元素被认领后超过一个小租期没重写，
+// 记录连同 payload 一起消失。按 grace 派生时，删除点 = 最后一次写入 + grace，
+// 永远晚于记录自己声明的到期点，且对慢写入有足够窗口。
+//
+// 已过期的记录（剩余 <= 0、通常就是墓碑：LockCount==0 且到期点是释放时刻）返回 0，
+// 由 Lua 里的 PERSIST 清掉 TTL，保证栅栏版本链不被服务端删除。
+//
+// 取"工具时间"（Lua 里的 redis.call('TIME')）而不是本机时间：同一批写入在
+// 脚本里看到的时钟与 TTL 计算用的时钟必须同源，否则本机与 Redis 差一个负偏移时，
+// 会给已经过期的记录重新设上很长的 TTL。
+func (x *RedisStorage) ttlMillis(info *storage.LockInformation) int64 {
+	if x.options.DisableRecordTTL || info == nil || info.LeaseExpireTime.IsZero() {
+		return 0
+	}
+	now, err := x.toolTime(context.Background())
+	if err != nil {
+		now = time.Now()
+	}
+	remaining := info.LeaseExpireTime.Sub(now)
+	if remaining <= 0 {
+		return 0
+	}
+	grace := x.options.RecordTTLGrace
+	if grace <= 0 {
+		grace = DefaultRedisRecordTTLGrace
+	}
+	window := remaining
+	if grace > window {
+		window = grace
+	}
+	// 取整向上（进 1ms）：取整只能让删除更晚。
+	ms := window.Milliseconds()
+	if window%time.Millisecond != 0 {
+		ms++
+	}
+	if ms < 1 {
+		ms = 1
+	}
+	return ms
+}
+
+// toolTime 读取 Redis 服务端时钟（与 Lua 脚本里 redis.call('TIME') 同源）。
+func (x *RedisStorage) toolTime(ctx context.Context) (time.Time, error) {
+	return x.client.Time(ctx).Result()
 }
 
 // GetTime 获取 Redis 服务端时间
@@ -454,7 +540,7 @@ func (x *RedisStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CA
 	}
 	seen := make(map[string]struct{}, len(ops))
 	keys := make([]string, 0, len(ops)*2)
-	args := make([]interface{}, 0, len(ops)*3)
+	args := make([]interface{}, 0, len(ops)*4)
 	for _, op := range ops {
 		if op.LockID == "" || op.Information == nil || op.NewVersion == 0 {
 			return storage_lock.ErrInvalidOptions
@@ -468,6 +554,7 @@ func (x *RedisStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CA
 			strconv.FormatUint(uint64(op.ExpectedVersion), 10),
 			strconv.FormatUint(uint64(op.NewVersion), 10),
 			op.Information.ToJsonString(),
+			x.ttlMillis(op.Information),
 		)
 	}
 	result, err := x.client.Eval(ctx, batchScript, keys, args...).Int64()
