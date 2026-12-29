@@ -10,7 +10,8 @@ _发布日期：2026-10-12_
 
 - build: 依赖改为已发布版本，移除本地 replace
 
-## Unreleased
+## v0.2.0
+_发布日期：2026-12-30_
 
 ### 新增
 
@@ -19,4 +20,3 @@ _发布日期：2026-10-12_
   参数非法（空 LockID / nil Information / NewVersion=0 / 重复 LockID）在任何存储访问前返回；
   任一前提不成立时一个 key 都不写。
 
-- build: 升级依赖到 go-storage/go-storage-lock v0.1.0
