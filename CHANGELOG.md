@@ -1,14 +1,11 @@
 # Changelog
 
-## v0.0.2
-_发布日期：2026-10-24_
+## Unreleased
 
-- build: use published go-events v0.0.5
+### 修复
 
-## v0.0.1
-_发布日期：2026-10-12_
-
-- build: 依赖改为已发布版本，移除本地 replace
+- 测试 `redis_lease_test.go` 现在能用上 `storage.LeaseBinder` / `CheckLeaseBinding`：
+  go-storage 升到 v0.2.0（该接口在此版本引入），go-storage-lock 升到 v0.3.8。
 
 ## v0.2.0
 _发布日期：2026-12-30_
@@ -20,3 +17,13 @@ _发布日期：2026-12-30_
   参数非法（空 LockID / nil Information / NewVersion=0 / 重复 LockID）在任何存储访问前返回；
   任一前提不成立时一个 key 都不写。
 
+
+## v0.0.2
+_发布日期：2026-10-24_
+
+- build: use published go-events v0.0.5
+
+## v0.0.1
+_发布日期：2026-10-12_
+
+- build: 依赖改为已发布版本，移除本地 replace
