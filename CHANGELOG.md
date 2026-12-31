@@ -3,6 +3,8 @@
 ## Unreleased
 
 - ci: workflow 改用 `go-version-file` 读取 go.mod 的 Go 版本，不再写死 1.23/1.25
+- feat: 实现 `storage.HealthCheckable`（`Health(ctx) error`）：一次 `PING` 往返，验证 Redis 服务端可达；
+  client 未初始化时返回明确的 redis 层错误而不是 nil 解引用。
 
 ## v0.2.1
 _发布日期：2026-12-30_

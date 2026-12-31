@@ -125,6 +125,7 @@ type RedisStorage struct {
 }
 
 var _ storage.Storage = &RedisStorage{}
+var _ storage.HealthCheckable = &RedisStorage{}
 
 // NewRedisStorage 创建一个基于 Redis 的存储引擎
 func NewRedisStorage(ctx context.Context, options *RedisStorageOptions) (*RedisStorage, error) {
@@ -572,4 +573,15 @@ func (x *RedisStorage) CompareAndSwapBatch(ctx context.Context, ops []storage.CA
 		// 脚本只可能返回 0/1/2；其它值说明脚本与客户端不匹配，不能当成成功。
 		return fmt.Errorf("redis batch script returned unexpected code %d", result)
 	}
+}
+
+// ------------------------------------------------ ---------------------------------------------------------------------
+
+// Health 实现 storage.HealthCheckable：一次 PING 往返，验证 Redis 服务端可达。
+// 不读锁 key，避免把健康检查与具体租约状态耦合。
+func (x *RedisStorage) Health(ctx context.Context) error {
+	if x.client == nil {
+		return fmt.Errorf("redis storage not initialized (client is nil), check Init")
+	}
+	return x.client.Ping(ctx).Err()
 }
